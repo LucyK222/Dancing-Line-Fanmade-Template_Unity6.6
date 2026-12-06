@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音乐打点</title>
+<style>
+:root { color-scheme: dark; font: 16px/1.55 system-ui,sans-serif; background:#151820; color:#edf0f7 }
+body { max-width:780px; margin:3rem auto; padding:0 1rem }
+h1 { margin:0 0 1rem } h2 { font-size:1.15rem }
+section { background:#212632; border:1px solid #3b4457; border-radius:12px; padding:1rem; margin:1rem 0 }
+.row { display:flex; flex-wrap:wrap; align-items:end; gap:.75rem }
+label { display:grid; gap:.3rem } label.check { display:flex; align-items:center }
+input,select,button,textarea { font:inherit; color:inherit; background:#151820; border:1px solid #636e84; border-radius:6px; padding:.45rem .65rem }
+input[type=number] { width:7rem } input[type=file],audio { max-width:100% }
+button { cursor:pointer } button:disabled { opacity:.45; cursor:default }
+.primary { background:#abdafd; color:#102331; font-weight:bold }
+audio,textarea { width:100%; box-sizing:border-box; margin-top:.7rem }
+textarea { min-height:6rem } small,p { color:#c4cddd } #status {min-height:1.5em}
+</style>
+</head>
+<body>
+<h1>音乐打点</h1>
+<section aria-label="录制">
+<label>选择音频<input id="file" type="file" accept="audio/*,.mp3,.wav,.m4a"></label>
+<audio id="audio" controls preload="metadata"></audio>
+<div class="row">
+<label>起点（秒）<input id="start" type="number" min="0" step=".01" value="0"></label>
+<label>终点（秒）<input id="end" type="number" min=".01" step=".01" value="96"></label>
+<button class="primary" id="record" disabled>从起点录制</button>
+<button id="stop" disabled>停止</button>
+<button id="tap" disabled>记一个点</button>
+</div>
+<p>录制时用空格键打点。重新录制会追加打点，可以先清空旧点。</p>
+<div class="row"><button id="undo" disabled>撤销上一个点</button><button id="clear" disabled>清空</button><button id="preview" disabled>试听打点</button></div>
+<p id="status" role="status">先选择音频文件。</p>
+</section>
+
+<section aria-label="节拍对齐">
+<h2>节拍对齐</h2>
+<div class="row">
+<label class="check"><input id="snap" type="checkbox">启用吸附</label>
+<label>BPM<input id="bpm" type="number" min=".01" step=".01" value="129"></label>
+<label>参考拍点（秒）<input id="anchor" type="number" min="0" step=".001" value="0"></label>
+<label>网格<select id="grid"><option value="1">整拍</option><option value="2">半拍</option></select></label>
+<label>吸附范围（毫秒）<input id="limit" type="number" min="0" step="1" value="90"></label>
+</div>
+<small>参考拍点填任意一个你确认过的整拍时间。只有够近的点才会吸附，原始打点会保留。</small>
+</section>
+
+<section aria-label="导出">
+<h2>Unity 时间戳 <small id="count"></small></h2>
+<textarea id="output" readonly aria-label="Unity 时间戳">[]</textarea>
+<div class="row"><button id="copy" disabled>复制时间戳</button><button id="json" disabled>导出 JSON</button></div>
+</section>
+
+<script>
+'use strict';
+const get = id => document.getElementById(id);
+const audio = get('audio');
+const points = [];
+let mode = '', sourceUrl = '', context, endTime, previewPoints = [], cursor = 0, frame = 0;
+const say = message => { get('status').textContent = message; };
+const value = id => get(id).valueAsNumber;
+function gridSettings() {
+  return { enabled: get('snap').checked, bpm: value('bpm'), anchorMs: value('anchor') * 1000,
+    subdivisions: Number(get('grid').value), toleranceMs: value('limit') };
+}
+function snapTime(raw, settings, bounds) {
+  const {enabled,bpm,anchorMs,subdivisions,toleranceMs} = settings;
+  if (!enabled || !(bpm > 0) || !(anchorMs >= 0) || !(toleranceMs >= 0)) return raw;
+  const step = 60000 / bpm / subdivisions;
+  const target = Math.round(anchorMs + Math.round((raw - anchorMs) / step) * step);
+  return target > 0 && target >= bounds.start && target < bounds.end &&
+    Math.abs(target - raw) <= toleranceMs ? target : raw;
+}
+function outputTimes() {
+  const bounds = {start: value('start') * 1000, end: Math.min(value('end'), audio.duration) * 1000};
+  const settings = gridSettings();
+  return [...new Set(points.filter(t => t >= bounds.start && t < bounds.end)
+    .map(t => snapTime(t, settings, bounds)))].sort((a,b) => a-b);
+}
+function render() {
+  const times = outputTimes();
+  get('output').value = JSON.stringify(times).replaceAll(',', ', ');
+  get('count').textContent = '（' + times.length + ' 个可导出，' + points.length + ' 个原始打点）';
+  const ready = Number.isFinite(audio.duration);
+  get('record').disabled = !ready || Boolean(mode);
+  get('preview').disabled = !ready || !times.length || Boolean(mode);
+  get('stop').disabled = !mode;
+  get('tap').disabled = mode !== 'record';
+  get('undo').disabled = get('clear').disabled = !points.length;
+  get('copy').disabled = !times.length;
+  get('json').disabled = !points.length;
+}
+function stop(message) {
+  mode = '';
+  cancelAnimationFrame(frame);
+  audio.pause();
+  if (message) say(message);
+  render();
+}
+function beep() {
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  const now = context.currentTime;
+  oscillator.frequency.value = 850;
+  gain.gain.setValueAtTime(.12, now);
+  gain.gain.exponentialRampToValueAtTime(.001, now + .075);
+  oscillator.connect(gain).connect(context.destination);
+  oscillator.start(now);
+  oscillator.stop(now + .08);
+}
+function tick() {
+  if (!mode) return;
+  const now = audio.currentTime;
+  if (now >= endTime) { stop('已到设定终点。'); return; }
+  if (mode === 'preview') {
+    while (cursor < previewPoints.length && previewPoints[cursor] <= now * 1000) {
+      if (now * 1000 - previewPoints[cursor] < 100) beep();
+      cursor++;
+    }
+  }
+  frame = requestAnimationFrame(tick);
+}
+async function play(nextMode) {
+  const start = value('start');
+  const end = Math.min(value('end'), audio.duration);
+  if (!(start >= 0 && end > start)) { say('请把终点设在起点之后。'); return; }
+  mode = nextMode;
+  endTime = end;
+  previewPoints = outputTimes();
+  cursor = 0;
+  audio.currentTime = start;
+  render();
+  try {
+    if (mode === 'preview') {
+      context ??= new AudioContext();
+      await context.resume();
+    }
+    if (mode !== nextMode) return;
+    await audio.play();
+    if (mode !== nextMode) return;
+    say(mode === 'record' ? '正在录制，跟着音乐按空格。' : '正在试听，打点处会响一声。');
+    frame = requestAnimationFrame(tick);
+  } catch { stop('播放失败，请重新选择音频。'); }
+}
+function tap() {
+  if (mode !== 'record' || audio.paused || audio.seeking) return;
+  const time = Math.round(audio.currentTime * 1000);
+  if (time <= 0 || time >= endTime * 1000) return;
+  points.push(time);
+  say('已记录 ' + time + ' 毫秒。');
+  render();
+}
+get('file').addEventListener('change', event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  if (points.length && !confirm('更换音乐会清空现有打点。继续吗？')) return;
+  stop();
+  points.length = 0;
+  if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+  sourceUrl = URL.createObjectURL(file);
+  audio.src = sourceUrl;
+  say('正在读取音频…');
+  render();
+});
+audio.addEventListener('loadedmetadata', () => {
+  if (value('end') > audio.duration) get('end').value = Math.floor(audio.duration * 100) / 100;
+  say('音频已就绪。');
+  render();
+});
+audio.addEventListener('error', () => stop('浏览器无法读取这份音频，请试试 MP3 或 WAV。'));
+audio.addEventListener('ended', () => stop('播放结束。'));
+audio.addEventListener('pause', () => { if (mode && audio.paused) stop('已暂停。'); });
+audio.addEventListener('seeked', () => {
+  if (mode === 'preview') {
+    cursor = previewPoints.findIndex(time => time >= audio.currentTime * 1000 - 15);
+    if (cursor === -1) cursor = previewPoints.length;
+  }
+});
+get('record').onclick = () => play('record');
+get('preview').onclick = () => play('preview');
+get('stop').onclick = () => stop('已停止。');
+get('tap').onclick = tap;
+get('undo').onclick = () => { points.pop(); say('已撤销上一个打点。'); render(); };
+get('clear').onclick = () => {
+  if (confirm('清空全部原始打点？')) { stop('已清空。'); points.length = 0; render(); }
+};
+document.addEventListener('keydown', event => {
+  if (event.code !== 'Space' || mode !== 'record' || event.target.closest('input, textarea, select, [contenteditable]')) return;
+  event.preventDefault();
+  if (!event.repeat) tap();
+}, true);
+for (const id of ['start','end','snap','bpm','anchor','grid','limit']) get(id).addEventListener('input', render);
+get('copy').onclick = async () => {
+  const output = get('output');
+  try { await navigator.clipboard.writeText(output.value); say('已复制，可以粘贴到 Unity Parse。'); }
+  catch { output.focus(); output.select(); say('已选中时间戳，请按 ⌘C 或 Ctrl+C 复制。'); }
+};
+get('json').onclick = () => {
+  const data = { audio: get('file').files[0]?.name, startSeconds: value('start'), endSeconds: value('end'),
+    grid: gridSettings(), rawMilliseconds: points, exportedMilliseconds: outputTimes() };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:'application/json'}));
+  const link = Object.assign(document.createElement('a'), {href:url, download:'beat-timestamps.json'});
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+render();
+</script>
+</body>
+</html>
